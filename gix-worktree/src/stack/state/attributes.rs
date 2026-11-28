@@ -80,14 +80,20 @@ impl Attributes {
 
 type PatternList = gix_glob::search::pattern::List<gix_attributes::search::Attributes>;
 
+pub(crate) struct Directory {
+    patterns: PatternList,
+    info: Option<PatternList>,
+    is_root: bool,
+}
+
 impl Attributes {
     pub(crate) fn pop_directory(&mut self) {
         self.stack.pop_pattern_list().expect("something to pop");
     }
 
     #[expect(clippy::too_many_arguments)]
-    pub(crate) fn push_directory(
-        &mut self,
+    pub(crate) fn read_directory(
+        &self,
         root: &Path,
         dir: &Path,
         rela_dir: &BStr,
@@ -95,14 +101,8 @@ impl Attributes {
         id_mappings: &[PathIdMapping],
         objects: &dyn gix_object::Find,
         stats: &mut Statistics,
-    ) -> std::io::Result<()> {
+    ) -> std::io::Result<Directory> {
         use gix_attributes::search::Attributes as Parse;
-
-        let is_root = root == dir;
-        // An empty path or a failed first component can cause another push of the root, which is never popped.
-        if is_root && self.stack.num_pattern_lists() != 0 {
-            return self.load_info_attributes(buf, stats);
-        }
 
         let mut from_index = |buf: &mut Vec<u8>| -> std::io::Result<_> {
             let path = gix_path::join_bstr_unix_pathsep(rela_dir, ".gitattributes");
@@ -134,34 +134,35 @@ impl Attributes {
                 list => list,
             },
         };
-        // Even directories without a file need a stack entry for the matching pop.
-        self.stack.add_pattern_list(
-            patterns.unwrap_or(PatternList {
+        let info = match self.info_attributes.as_ref() {
+            Some(path) => {
+                let list = PatternList::from_file(path, None, true, buf, Parse)?;
+                stats.pattern_files += usize::from(list.is_some());
+                stats.tried_pattern_files += 1;
+                list
+            }
+            None => None,
+        };
+        Ok(Directory {
+            // Even directories without a file need a stack entry for the matching pop.
+            patterns: patterns.unwrap_or(PatternList {
                 patterns: Vec::new(),
                 source: None,
                 base: None,
             }),
-            &mut self.collection,
-            is_root,
-        );
-        if is_root {
-            self.load_info_attributes(buf, stats)?;
-        }
-        Ok(())
+            info,
+            is_root: rela_dir.is_empty(),
+        })
     }
 
-    fn load_info_attributes(&mut self, buf: &mut Vec<u8>, stats: &mut Statistics) -> std::io::Result<()> {
-        if let Some(info_attr) = &self.info_attributes {
-            let list = PatternList::from_file(info_attr, None, true, buf, gix_attributes::search::Attributes)?;
-            self.info_attributes = None;
-            stats.pattern_files += usize::from(list.is_some());
-            stats.tried_pattern_files += 1;
-            if let Some(list) = list {
-                self.info.add_pattern_list(list, &mut self.collection, true);
-            }
+    /// Register names and macro definitions only after all reads for this directory have succeeded.
+    pub(crate) fn push_directory(&mut self, directory: Directory) {
+        self.stack
+            .add_pattern_list(directory.patterns, &mut self.collection, directory.is_root);
+        if let Some(info) = directory.info {
+            self.info.add_pattern_list(info, &mut self.collection, true);
         }
-
-        Ok(())
+        self.info_attributes = None;
     }
 
     pub(crate) fn matching_attributes(
